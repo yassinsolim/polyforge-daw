@@ -107,6 +107,7 @@ test('drum steps toggle, take accents, and undo', async ({ page }) => {
   await expect(step).toHaveAccessibleName(/accent/);
   await page.getByRole('button', { name: 'Undo' }).click();
   await expect(step).not.toHaveAccessibleName(/accent/);
+  await expect(step).toHaveAttribute('data-vel', '92');
   await step.click();
   await expect(step).toHaveAttribute('aria-pressed', 'false');
 });

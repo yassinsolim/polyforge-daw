@@ -194,6 +194,9 @@ addEventListener('keyup', (e) => {
   if (e.code === 'Space' && e.target instanceof HTMLButtonElement && !e.target.closest('dialog')) e.preventDefault();
 });
 
+// Two quick clicks are two edits; a drag is one.
+addEventListener('pointerdown', () => store.endGesture(), true);
+
 function refresh() {
   for (const v of views) v.update();
   attr(play, 'aria-pressed', player.playing);

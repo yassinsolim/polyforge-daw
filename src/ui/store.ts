@@ -48,6 +48,11 @@ export class Store {
     this.touch();
   }
 
+  /** Makes the next edit its own undo step, however soon it comes. */
+  endGesture() {
+    this.lastKey = '';
+  }
+
   select(change: Partial<Pick<Store, 'part' | 'track' | 'bar' | 'octave'>>) {
     Object.assign(this, change);
     this.touch();
