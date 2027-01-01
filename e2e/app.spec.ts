@@ -79,7 +79,7 @@ test('grooves and presets switch while playing', async ({ page }) => {
   await play(page).click();
   const grooves = page.getByRole('group', { name: 'Starter grooves' }).getByRole('button');
   const tempo = page.getByLabel('Tempo in BPM');
-  for (const [i, bpm] of ['112', '128', '124', '88'].entries()) {
+  for (const [i, bpm] of ['112', '128', '124', '88', '130'].entries()) {
     await grooves.nth(i).click();
     await expect(tempo).toHaveValue(bpm);
     await expect(grooves.nth(i)).toHaveAttribute('aria-pressed', 'true');
@@ -178,7 +178,7 @@ test('a MIDI keyboard plays notes', async ({ page }) => {
 
 test('Export WAV downloads real stereo audio of the right length', async ({ page }) => {
   await page.goto('./');
-  await page.getByRole('button', { name: 'Export WAV' }).click();
+  await page.getByRole('button', { name: 'Export', exact: true }).click();
   await page.getByLabel('2 bars').check();
   await page.getByRole('checkbox').uncheck();
   await shot(page, 'export');
@@ -224,6 +224,177 @@ test('the display keeps its height when the window changes', async ({ page }) =>
   }
   expect(await height()).toBe(before);
   expect(before).toBeLessThan(450);
+});
+
+test('patterns are separate, copy with one click, and undo', async ({ page }) => {
+  await page.goto('./');
+  const tab = (name: string) => page.getByRole('button', { name: `Pattern ${name}`, exact: true });
+  const tom = page.getByRole('button', { name: /^Tom step 4/ });
+  await tom.click();
+  await page.getByRole('button', { name: 'Copy pattern A to D' }).click();
+  await expect(tab('D')).toHaveAttribute('aria-pressed', 'true');
+  await expect(tom).toHaveAttribute('aria-pressed', 'true');
+  await tom.click();
+  await expect(tom).toHaveAttribute('aria-pressed', 'false');
+  const undo = page.getByRole('button', { name: 'Undo' });
+  await undo.click();
+  await expect(tom).toHaveAttribute('aria-pressed', 'true');
+  await undo.click();
+  await expect(tab('D')).toHaveClass(/empty/);
+  await tab('A').click();
+  await expect(tom).toHaveAttribute('aria-pressed', 'true');
+  await tab('B').click();
+  await expect(tom).toHaveAttribute('aria-pressed', 'false');
+});
+
+/** Makes A, B and C one bar long at 200 BPM and chains A A B C. */
+async function shortSong(page: Page) {
+  await page.goto('./');
+  await page.getByLabel('Tempo in BPM').fill('200');
+  await page.getByLabel('Tempo in BPM').press('Enter');
+  for (const name of ['C', 'B', 'A']) {
+    await page.getByRole('button', { name: `Pattern ${name}`, exact: true }).click();
+    await page.getByRole('group', { name: 'Loop length in bars' }).getByRole('button', { name: '1', exact: true }).click();
+  }
+  const chain = page.getByRole('list', { name: 'Song chain' }).getByRole('button');
+  for (let n = await chain.count(); n > 1; n--) {
+    await chain.first().click();
+    await expect(chain).toHaveCount(n - 1);
+  }
+  for (const name of ['A', 'A', 'B', 'C']) await page.getByRole('button', { name: `Add pattern ${name} to the chain` }).click();
+  await chain.first().click();
+  await expect(chain).toHaveText(['A', 'A', 'B', 'C']);
+  await page.getByRole('button', { name: 'Song mode' }).click();
+}
+
+test('song mode plays the chain in order', async ({ page }) => {
+  await shortSong(page);
+  await expect(page.getByLabel('Song length')).toHaveText('4 bars');
+  await page.evaluate(() => {
+    const heard: number[] = [];
+    const look = () => {
+      const slot = [...document.querySelectorAll('.chain li')].findIndex((li) => li.classList.contains('now'));
+      if (slot >= 0 && slot !== heard.at(-1)) heard.push(slot);
+      document.body.dataset.heard = heard.slice(0, 6).join(' ');
+      requestAnimationFrame(look);
+    };
+    look();
+  });
+  await play(page).click();
+  await expect(page.locator('body')).toHaveAttribute('data-heard', '0 1 2 3 0 1', { timeout: 30_000 });
+  await shot(page, 'song-mode');
+});
+
+test('a chained song exports as MIDI and WAV at its full length', async ({ page }) => {
+  await shortSong(page);
+  const save = async (kind: string) => {
+    await page.getByRole('button', { name: 'Export', exact: true }).click();
+    await expect(page.getByRole('radio', { name: 'Whole song, 4 bars' })).toBeChecked();
+    await page.getByRole('checkbox').uncheck();
+    const download = page.waitForEvent('download');
+    await page.getByRole('button', { name: kind }).click();
+    const file = await download;
+    return { name: file.suggestedFilename(), data: await readFile(await file.path()) };
+  };
+  const midi = await save('Save MIDI');
+  expect(midi.name).toBe('polyforge-200bpm-4bars.mid');
+  expect(midi.data.toString('latin1', 0, 4)).toBe('MThd');
+  expect([4, 8, 10, 12].map((at) => (at === 4 ? midi.data.readUInt32BE(at) : midi.data.readUInt16BE(at)))).toEqual([6, 1, 3, 480]);
+  let at = 14;
+  for (let track = 0; track < 3; track++) {
+    expect(midi.data.toString('latin1', at, at + 4)).toBe('MTrk');
+    at += 8 + midi.data.readUInt32BE(at + 4);
+    expect([...midi.data.subarray(at - 3, at)]).toEqual([0xff, 0x2f, 0]);
+  }
+  expect(at).toBe(midi.data.length);
+  // 200 BPM is 300,000 microseconds per beat.
+  expect(midi.data.includes(Buffer.from([0xff, 0x51, 3, 0x04, 0x93, 0xe0]))).toBe(true);
+  const wav = await save('Render WAV');
+  expect(wav.name).toBe('polyforge-200bpm-4bars.wav');
+  expect((wav.data.length - 44) / 4).toBe(4 * 1.2 * 44100);
+});
+
+test('the pump slider ducks the synths on the kick and its LEDs follow', async ({ page }) => {
+  await page.goto('./');
+  const slider = page.getByRole('slider', { name: 'Sidechain pump' });
+  const meter = page.getByRole('meter', { name: /pump/i });
+  const deepest = () => page.evaluate(async () => {
+    let most = 0;
+    const until = performance.now() + 2500;
+    while (performance.now() < until) {
+      await new Promise(requestAnimationFrame);
+      most = Math.max(most, document.querySelectorAll('.leds .lit').length);
+    }
+    return most;
+  });
+  await slider.fill('0');
+  await play(page).click();
+  await expect.poll(() => level(page)).toBeGreaterThan(10);
+  await page.waitForTimeout(700);
+  expect(await deepest()).toBe(0);
+  await slider.scrollIntoViewIfNeeded();
+  const box = (await slider.boundingBox())!;
+  await page.mouse.move(box.x + 6, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width - 1, box.y + box.height / 2, { steps: 5 });
+  await page.mouse.up();
+  await expect(slider).toHaveValue('1');
+  expect(await deepest()).toBeGreaterThan(5);
+  await expect.poll(async () => Number(await meter.getAttribute('aria-valuenow'))).toBeGreaterThan(20);
+});
+
+test('the morph pad sweeps two knobs at once and can be reassigned', async ({ page }) => {
+  await page.goto('./');
+  await play(page).click();
+  const pad = page.locator('.xy-pad');
+  await pad.scrollIntoViewIfNeeded();
+  const box = (await pad.boundingBox())!;
+  const to = (x: number, y: number) => [box.x + x * box.width, box.y + (1 - y) * box.height] as const;
+  const value = (name: RegExp) => page.locator('.synth').getByRole('slider', { name }).getAttribute('aria-valuenow').then(Number);
+  await page.mouse.move(...to(0.1, 0.1));
+  await page.mouse.down();
+  // Cutoff runs from 30 Hz to 18 kHz on a logarithmic scale.
+  const near = (name: RegExp, v: number, by: number) => expect.poll(async () => Math.abs((await value(name)) - v)).toBeLessThan(by);
+  await near(/cutoff$/i, 30 * 600 ** 0.1, 3);
+  await near(/^(filter )?reso/i, 0.1, 0.02);
+  await page.mouse.move(...to(0.9, 0.8), { steps: 30 });
+  await near(/cutoff$/i, 30 * 600 ** 0.9, 400);
+  await near(/^(filter )?reso/i, 0.8, 0.02);
+  await shot(page, 'morph-pad');
+  await page.mouse.up();
+  await page.getByLabel('Morph pad Y axis').selectOption('Reverb send');
+  await page.mouse.click(...to(0.5, 0.95));
+  await near(/reverb/i, 0.95, 0.02);
+  await near(/^(filter )?reso/i, 0.8, 0.02);
+  if (process.env.GPU === '1') {
+    await page.waitForTimeout(1500);
+    expect(parseFloat((await page.locator('.fps').textContent())!)).toBeGreaterThan(55);
+  }
+});
+
+test('slides and filter accents are set per step', async ({ page }) => {
+  await page.goto('./');
+  const slide = page.getByRole('button', { name: 'Slide into step 7', exact: true });
+  const before = await slide.getAttribute('aria-pressed');
+  await slide.click();
+  await expect(slide).toHaveAttribute('aria-pressed', before === 'true' ? 'false' : 'true');
+  const lane = page.locator('.automation .lane');
+  await lane.scrollIntoViewIfNeeded();
+  const box = (await lane.boundingBox())!;
+  await page.mouse.move(box.x + box.width * (2.5 / 16), box.y + box.height * 0.75);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width * (9.5 / 16), box.y + box.height * 0.1, { steps: 20 });
+  await page.mouse.up();
+  const values = () => lane.getByRole('slider').evaluateAll((all) => all.map((b) => Number(b.getAttribute('aria-valuenow'))));
+  await expect.poll(async () => (await values())[9]).toBeGreaterThan(105);
+  const drawn = (await values()).slice(2, 10);
+  expect(drawn[0]).toBeGreaterThan(20);
+  expect(drawn.every((v, i) => i === 0 || v > drawn[i - 1]!)).toBe(true);
+  await page.getByRole('button', { name: /^Acid Warehouse/ }).click();
+  await play(page).click();
+  await expect.poll(() => level(page)).toBeGreaterThan(10);
+  await page.waitForTimeout(1500);
+  await shot(page, 'acid');
 });
 
 test('fits a phone without sideways page scrolling', async ({ page }) => {

@@ -27,6 +27,7 @@ const enum Stage { Idle, Attack, Decay, Release }
 export class Envelope {
   level = 0;
   private stage: Stage = Stage.Idle;
+  private before: Stage = Stage.Idle;
   private ca = 0;
   private cd = 0;
   private cr = 0;
@@ -45,7 +46,13 @@ export class Envelope {
     this.stage = Stage.Attack;
   }
   off() {
-    if (this.stage !== Stage.Idle) this.stage = Stage.Release;
+    if (this.stage === Stage.Idle || this.stage === Stage.Release) return;
+    this.before = this.stage;
+    this.stage = Stage.Release;
+  }
+  /** Takes back a release, as if the key had stayed down. */
+  resume() {
+    if (this.stage === Stage.Release) this.stage = this.before;
   }
   next(): number {
     switch (this.stage) {

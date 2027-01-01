@@ -1,4 +1,5 @@
 import { clamp, DIVISION_BEATS, Wave, type Patch } from '../params';
+import type { Slide } from './engine';
 import { Envelope } from './envelope';
 import { Ladder } from './filter';
 import { midiToHz, Pink, Random } from './math';
@@ -8,6 +9,12 @@ export const VOICES = 8;
 /** Pitch, filter and LFO are updated once per this many samples. */
 const CONTROL = 16;
 const VOICE_GAIN = 0.2;
+/** A slide takes this long, in seconds, or the Glide knob's time if that is longer. */
+const SLIDE_TIME = 0.08;
+/** A note ended by less than this, in seconds, can still be tied to the next. */
+const TIE_WINDOW = 0.005;
+/** How far a full filter accent opens the filter, in octaves. */
+const ACCENT_OCTAVES = 4;
 
 /** Continuous parameters glide to a new value instead of jumping. */
 const SMOOTHED = ['osc1Level', 'osc2Level', 'pulseWidth', 'spread', 'fmRatio', 'fmAmount', 'sub', 'noise', 'reso', 'envAmount', 'keyTrack', 'lfoDepth', 'width', 'level'] as const;
@@ -33,18 +40,31 @@ class Voice {
   private velTarget = 0;
   private subPhase = 0;
   private g = -1;
+  private sliding = false;
+  /** Samples since the key was let go. */
+  private released = 0;
 
   constructor(private readonly sampleRate: number, private readonly rnd: Random) {}
 
-  start(id: number, note: number, vel: number, patch: Patch, legato: boolean, from: number) {
+  /** Still sounding at the level it was let go at, so the next note can carry it on. */
+  get tieable() {
+    return this.amp.active && (this.held || this.released < TIE_WINDOW * this.sampleRate);
+  }
+
+  start(id: number, note: number, vel: number, patch: Patch, legato: boolean, from: number, slide = false) {
     const fresh = !this.amp.active;
     this.id = id;
     this.note = note;
     this.held = true;
+    this.sliding = slide;
     this.velTarget = vel;
-    if (legato) return;
+    if (legato) {
+      this.amp.resume();
+      this.filterEnv.resume();
+      return;
+    }
     this.vel = vel;
-    this.pitch = patch.glide > 0.002 && from >= 0 ? from : note;
+    this.pitch = (slide || patch.glide > 0.002) && from >= 0 ? from : note;
     if (fresh) {
       this.osc1.start(this.rnd, patch.osc1Wave);
       this.osc2.start(this.rnd, patch.osc2Wave);
@@ -65,13 +85,16 @@ class Voice {
 
   stop() {
     this.held = false;
+    this.released = 0;
     this.amp.off();
     this.filterEnv.off();
   }
 
   render(p: Patch, cutoffOct: number, lfo: number, bend: number, outL: Float32Array, outR: Float32Array, at: number, n: number) {
     const sr = this.sampleRate;
-    this.pitch += (this.note - this.pitch) * (1 - Math.exp((-n * 4) / (p.glide * sr)));
+    if (!this.held) this.released += n;
+    const glide = this.sliding ? Math.max(p.glide, SLIDE_TIME) : p.glide;
+    this.pitch += (this.note - this.pitch) * (1 - Math.exp((-n * 4) / (glide * sr)));
     this.vel += (this.velTarget - this.vel) * 0.05;
     const vibrato = p.lfoDest === 1 ? lfo * p.lfoDepth * p.lfoDepth * 2 : 0;
     const pitch = this.pitch + bend + vibrato;
@@ -139,6 +162,9 @@ type Held = { id: number; note: number; vel: number };
 /** One synth part: eight voices, a shared LFO, and mono mode with legato slides. */
 export class Synth {
   bend = 0;
+  /** How far the sequencer opens the filter now, 0-1. */
+  accent = 0;
+  private accentOct = 0;
   private readonly voices: Voice[];
   private readonly rnd: Random;
   private readonly cur: Patch;
@@ -182,15 +208,18 @@ export class Synth {
     this.lfoPhase = 0;
   }
 
-  noteOn(id: number, note: number, vel: number) {
+  noteOn(id: number, note: number, vel: number, slide?: Slide) {
+    const from = slide?.from ?? this.lastNote;
     if (this.cur.mono) {
-      const legato = this.stack.length > 0;
+      const v = this.voices[0]!;
+      const legato = this.stack.length > 0 || (slide !== undefined && v.tieable);
       this.stack.push({ id, note, vel });
-      this.voices[0]!.start(id, note, vel, this.cur, legato, this.lastNote);
+      v.start(id, note, vel, this.cur, legato, from, slide !== undefined);
     } else {
-      const v = this.allocate(note);
+      const tied = slide?.tie ? this.tiedVoice(slide.from) : undefined;
+      const v = tied ?? this.allocate(note);
       v.age = ++this.clock;
-      v.start(id, note, vel, this.cur, false, this.lastNote);
+      v.start(id, note, vel, this.cur, tied !== undefined, from, slide !== undefined);
     }
     this.lastNote = note;
   }
@@ -211,6 +240,13 @@ export class Synth {
   releaseAll(test: (id: number) => boolean = () => true) {
     for (const id of this.stack.map((h) => h.id)) if (test(id)) this.noteOff(id);
     for (const v of this.voices) if (v.held && test(v.id)) v.stop();
+  }
+
+  /** The sequencer's voice that plays `note` or just did; the oldest, as newer ones may have slid there this instant. */
+  private tiedVoice(note: number): Voice | undefined {
+    let found: Voice | undefined;
+    for (const v of this.voices) if (v.id > 0 && v.note === note && v.tieable && (!found || v.age < found.age)) found = v;
+    return found;
   }
 
   private allocate(note: number): Voice {
@@ -253,8 +289,10 @@ export class Synth {
       const ease = 1 - Math.exp(-m / (0.008 * this.sampleRate));
       for (const k of SMOOTHED) cur[k] += (target[k] - cur[k]) * ease;
       this.cutoffOct += (Math.log2(target.cutoff) - this.cutoffOct) * ease;
+      // Twice as fast as the knobs, so that an accent is open when its note strikes.
+      this.accentOct += (this.accent * ACCENT_OCTAVES - this.accentOct) * (1 - (1 - ease) ** 2);
       const lfo = this.lfo(m, bpm);
-      for (const v of this.voices) if (v.amp.active) v.render(cur, this.cutoffOct, lfo, this.bend, outL, outR, at + i, m);
+      for (const v of this.voices) if (v.amp.active) v.render(cur, this.cutoffOct + this.accentOct, lfo, this.bend, outL, outR, at + i, m);
     }
   }
 }

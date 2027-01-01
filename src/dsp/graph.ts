@@ -97,6 +97,8 @@ export async function loadEngine(ctx: BaseAudioContext) {
 export class Graph {
   readonly output: AudioWorkletNode;
   onReduction?: (gain: number) => void;
+  /** The lowest gain the pump has applied since the last call. */
+  onPump?: (gain: number) => void;
   private readonly engine: AudioWorkletNode;
   private readonly channels: Channel[];
   private readonly room: GainNode;
@@ -110,6 +112,7 @@ export class Graph {
   constructor(private readonly ctx: BaseAudioContext, song: Song, events: EngineEvent[] = []) {
     const processorOptions: EngineOptions = { params: engineParams(song), events };
     this.engine = new AudioWorkletNode(ctx, 'polyforge-engine', { numberOfInputs: 0, numberOfOutputs: PARTS + 1, outputChannelCount: new Array(PARTS + 1).fill(2), processorOptions });
+    this.engine.port.onmessage = ({ data }: MessageEvent<number>) => this.onPump?.(data);
     this.output = new AudioWorkletNode(ctx, 'polyforge-limiter', { channelCount: 2, channelCountMode: 'explicit', outputChannelCount: [2] });
     this.output.port.onmessage = ({ data }: MessageEvent<number>) => this.onReduction?.(data);
 

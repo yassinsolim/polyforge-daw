@@ -1,6 +1,6 @@
 import type { Master, Patch, TrackParams } from './params';
 import { COWBELL, PRESETS } from './presets';
-import { emptySong, NORMAL, STEPS, type Note, type Song } from './song';
+import { emptyPartPattern, emptySong, MAX_BARS, NORMAL, STEPS, type Note, type Song } from './song';
 
 /** One bar of a drum: x normal, X accent, o soft, - rest. */
 const steps = (s: string) => Array.from({ length: STEPS }, (_, i) => ({ X: 122, x: NORMAL, o: 52 })[s.replaceAll(' ', '')[i]!] ?? 0);
@@ -13,8 +13,12 @@ function bar(index: number, text: string): Note[] {
   });
 }
 const bars = (...text: string[]) => text.flatMap((t, i) => bar(i, t));
+const everyBar = <T>(one: T[]): T[] => Array.from({ length: MAX_BARS }, () => one).flat();
+/** One bar of filter accents, a digit 0-9 per step. */
+const levels = (s: string) => [...s.replaceAll(' ', '')].map((d) => Math.round((Number(d) / 9) * 127));
 
-type PartSpec = { preset: string; base: number; notes: Note[]; tweak?: Partial<Patch> };
+/** `slides` (x marks one) and `accents` are one bar, repeated. */
+type PartSpec = { preset: string; base: number; notes: Note[]; tweak?: Partial<Patch>; slides?: string; accents?: string };
 type GrooveSpec = {
   name: string;
   master: Partial<Master>;
@@ -24,19 +28,34 @@ type GrooveSpec = {
   parts: PartSpec[];
 };
 
+const HATS = [3, 4];
+
+/** Pattern A is the whole groove, B a break with only the hats and part 1, C the drums and part 2. D is left empty. */
 function build(spec: GrooveSpec): Song {
   const song = emptySong(PRESETS[0]!.patch);
   Object.assign(song.master, spec.master);
   song.root = spec.root;
   song.scale = spec.scale;
+  const a = song.patterns[0]!;
   spec.drums.forEach(([pattern, params], i) => {
-    song.tracks[i]!.steps = steps(pattern);
+    a.drums[i] = steps(pattern);
     Object.assign(song.tracks[i]!.params, params);
   });
-  song.parts = spec.parts.map((p) => {
+  song.parts = spec.parts.map((p, i) => {
+    const lane = a.parts[i]!;
+    lane.notes = p.notes;
+    if (p.slides) lane.slides = everyBar(steps(p.slides).map(Boolean));
+    if (p.accents) lane.accents = everyBar(levels(p.accents));
     const preset = PRESETS.findIndex((x) => x.name === p.preset);
-    return { preset, base: p.base, notes: p.notes, mute: false, patch: { ...PRESETS[preset]!.patch, ...p.tweak } };
+    return { preset, base: p.base, mute: false, patch: { ...PRESETS[preset]!.patch, ...p.tweak } };
   });
+  const b = structuredClone(a);
+  b.drums.forEach((d, i) => HATS.includes(i) || d.fill(0));
+  b.parts[1] = emptyPartPattern();
+  const c = structuredClone(a);
+  c.parts[0] = emptyPartPattern();
+  song.patterns.splice(1, 2, b, c);
+  song.chain = [0, 0, 1, 2];
   return song;
 }
 
@@ -161,6 +180,39 @@ const SPECS: GrooveSpec[] = [
       {
         preset: 'Deep Sub 808 Bass', base: 24, tweak: { drive: 0.45, cutoff: 900, glide: 0.04, ampD: 1.4 },
         notes: bars('0:5:38! 7:2:38 10:4:38! 14:2:33', '0:5:31! 7:2:31 10:4:31! 14:2:35', '0:5:36! 7:2:36 10:4:36! 14:2:31', '0:5:33! 7:2:33 10:4:33! 14:2:37'),
+      },
+    ],
+  },
+  {
+    name: 'Acid Warehouse',
+    master: { bpm: 130, swing: 0.06, tape: 0.5, duck: 0.5, room: 0.12, delayTime: 3, delayFeedback: 0.38, delayTone: 3000, reverbTime: 1.8 },
+    root: 9,
+    scale: 0,
+    drums: [
+      ['X--- X--- X--- X---', { tone: 0.7, decay: 0.45 }],
+      ['---- ---- ---- ---o', { level: 0.5 }],
+      ['---- X--- ---- X---', { level: 0.7 }],
+      ['x-o- x-o- x-o- x-oo', { level: 0.55, decay: 0.35 }],
+      ['--X- --X- --X- --X-', { level: 0.65, decay: 0.4 }],
+      ['---o --x- ---o -x--', { level: 0.4, tune: 2, pan: 0.3 }],
+      ['---- ---- ---- ----'],
+      ['---- ---- ---- ----', { level: 0.5 }],
+    ],
+    parts: [
+      {
+        preset: 'Acid 303 Squelch', base: 33,
+        notes: bars(
+          '0:1:33! 1:1:33 2:1:45 3:1:33 4:1:36! 6:1:33 7:1:45 8:1:33! 9:1:40 10:1:33 11:1:43 12:1:45! 14:1:33 15:1:36',
+          '0:1:33! 1:1:33 2:1:45 3:1:33 4:1:36! 6:1:33 7:1:45 8:1:33! 9:1:40 10:1:33 11:1:43 12:1:48! 14:1:45 15:1:43',
+          '0:1:33! 1:1:33 2:1:45 3:1:33 4:1:38! 6:1:33 7:1:45 8:1:33! 9:1:41 10:1:33 11:1:40 12:1:45! 14:1:33 15:1:36',
+          '0:1:33! 1:1:33 2:1:45 3:1:33 4:1:36! 6:1:33 7:1:45 8:1:38! 9:1:43 10:1:38 11:1:43 12:1:50! 14:1:48 15:1:45',
+        ),
+        slides: '--x- ---x -x-- ---x',
+        accents: '5020 7003 4060 9025',
+      },
+      {
+        preset: 'Pluck Lead', base: 55, tweak: { reverb: 0.35, delay: 0.3 },
+        notes: bars('3:1:57+60+64! 6:2:57+60+64', '3:1:57+60+64! 6:2:57+60+64 11:1:57+60+64', '3:1:57+60+65! 6:2:57+60+65', '3:1:55+59+62! 6:2:55+59+62 14:1:59+62+67'),
       },
     ],
   },

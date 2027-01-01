@@ -3,9 +3,13 @@ import './style.css';
 import { Player } from './audio';
 import { GROOVES } from './grooves';
 import { PRESETS } from './presets';
+import { bounce } from './export/bounce';
+import { encodeMidi } from './export/midi';
 import { shareUrl, songFromHash } from './export/share';
+import { songSteps } from './sequencer/arrange';
 import { connectMidi } from './sequencer/midi';
-import { STEPS } from './song';
+import { PATTERN_NAMES, STEPS } from './song';
+import { arranger } from './ui/arranger';
 import { button, knob } from './ui/controls';
 import { attr, h, text } from './ui/dom';
 import { drumGrid } from './ui/drum-grid';
@@ -14,6 +18,7 @@ import { masterBinding, masterRack } from './ui/master';
 import { pianoRoll } from './ui/piano-roll';
 import { Store } from './ui/store';
 import { synthPanel } from './ui/synth-panel';
+import { xyPad } from './ui/xy-pad';
 import { Visualizer, type AudioTap, type VisualMode } from './visuals/visualizer';
 
 const shared = songFromHash(location.hash);
@@ -95,37 +100,53 @@ const midi = button('Connect MIDI', () => {
 });
 
 const exportDialog = h('dialog', { class: 'export', 'aria-labelledby': 'export-title' });
-const barsInput = (n: number) => h('label', {}, h('input', { type: 'radio', name: 'bars', value: n, checked: n === 4 }), `${n} bars`);
+const barsInput = (n: number) => h('label', {}, h('input', { type: 'radio', name: 'bars', value: n }), `${n} bars`);
+const whole = h('span');
+const wholeBars = () => songSteps(store.song) / STEPS;
 const tail = h('input', { type: 'checkbox', checked: true });
 const render = h('button', { type: 'submit', class: 'primary' }, 'Render WAV');
+const saveMidi = h('button', { type: 'submit' }, 'Save MIDI');
 const form = h('form', {},
-  h('h2', { id: 'export-title' }, 'Export WAV'),
-  h('p', {}, 'Your track as 16-bit stereo at 44.1 kHz.'),
-  h('fieldset', {}, h('legend', {}, 'Length'), barsInput(2), barsInput(4), barsInput(8)),
-  h('label', {}, tail, 'Let the echo and reverb ring out (off for a seamless loop length)'),
-  h('div', { class: 'actions' }, button('Cancel', () => exportDialog.close()), render),
+  h('h2', { id: 'export-title' }, 'Export'),
+  h('p', {}, 'WAV is the finished sound, 16-bit stereo at 44.1 kHz. MIDI is the notes, for Ableton Live, FL Studio, Logic Pro and others.'),
+  h('fieldset', {}, h('legend', {}, 'Length'), h('label', {}, h('input', { type: 'radio', name: 'bars', value: 'whole', checked: true }), whole), barsInput(2), barsInput(4), barsInput(8)),
+  h('label', {}, tail, 'Let the echo and reverb of the WAV ring out (off for a seamless loop length)'),
+  h('div', { class: 'actions' }, button('Cancel', () => exportDialog.close()), saveMidi, render),
 );
 exportDialog.append(form);
+function openExport() {
+  const { song } = store;
+  const n = wholeBars();
+  text(whole, `${song.songMode ? 'Whole song' : `Pattern ${PATTERN_NAMES[song.current]}`}, ${n} ${n === 1 ? 'bar' : 'bars'}`);
+  exportDialog.showModal();
+}
+function save(blob: Blob, name: string, size: string) {
+  const url = URL.createObjectURL(blob);
+  h('a', { href: url, download: name }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  say(`Saved ${name}, ${size}.`);
+}
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
-  const bars = Number(new FormData(form).get('bars'));
-  render.disabled = true;
-  text(render, 'Rendering');
+  const length = new FormData(form).get('bars');
+  const bars = length === 'whole' ? wholeBars() : Number(length);
+  const name = `polyforge-${store.song.master.bpm}bpm-${bars}${bars === 1 ? 'bar' : 'bars'}`;
+  render.disabled = saveMidi.disabled = true;
   try {
-    const { bounce } = await import('./export/bounce');
-    const blob = new Blob([await bounce(store.song, bars, tail.checked)], { type: 'audio/wav' });
-    const url = URL.createObjectURL(blob);
-    const name = `polyforge-${store.song.master.bpm}bpm-${bars}bars.wav`;
-    h('a', { href: url, download: name }).click();
-    setTimeout(() => URL.revokeObjectURL(url), 60_000);
-    exportDialog.close();
-    say(`Saved ${name}, ${(blob.size / 1e6).toFixed(1)} MB.`);
+    if (e.submitter === saveMidi) {
+      const blob = new Blob([encodeMidi(store.song, bars)], { type: 'audio/midi' });
+      save(blob, `${name}.mid`, `${(blob.size / 1e3).toFixed(1)} kB`);
+    } else {
+      text(render, 'Rendering');
+      const blob = new Blob([await bounce(store.song, bars, tail.checked)], { type: 'audio/wav' });
+      save(blob, `${name}.wav`, `${(blob.size / 1e6).toFixed(1)} MB`);
+    }
   } catch (error) {
     console.error(error);
-    say(`The render failed: ${error instanceof Error ? error.message : String(error)}`, 0);
-    exportDialog.close();
+    say(`The export failed: ${error instanceof Error ? error.message : String(error)}`, 0);
   } finally {
-    render.disabled = false;
+    exportDialog.close();
+    render.disabled = saveMidi.disabled = false;
     text(render, 'Render WAV');
   }
 });
@@ -155,14 +176,16 @@ const roll = pianoRoll(store, (pitches) => {
 });
 const keys = keyboard(store, input);
 const rack = masterRack(store);
+const pad = xyPad(store);
+const arrange = arranger(store);
 const meter = h('div', { class: 'meter', role: 'meter', 'aria-label': 'Output level', 'aria-valuemin': 0, 'aria-valuemax': 100 }, h('i'));
-const views = [drums, synth, roll, keys, rack, swing, volume];
+const views = [arrange, drums, synth, roll, keys, rack, pad, swing, volume];
 
 document.getElementById('app')!.append(
   h('header', {},
     h('div', { class: 'title' },
       h('h1', {}, 'POLY', h('span', {}, 'FORGE')),
-      h('div', { class: 'files' }, undo, redo, midi, share, button('Export WAV', () => exportDialog.showModal(), { class: 'primary' })),
+      h('div', { class: 'files' }, undo, redo, midi, share, button('Export', openExport, { class: 'primary' })),
     ),
     h('div', { class: 'deck' },
       h('div', { class: 'transport' }, play, h('label', { class: 'picker bpm' }, bpm, h('span', { class: 'label' }, 'BPM')), swing.el),
@@ -172,8 +195,9 @@ document.getElementById('app')!.append(
     status,
   ),
   h('main', {},
+    arrange.el,
     h('section', { class: 'screen', 'aria-label': 'Visualizer' }, canvas, hint, h('div', { class: 'screen-bar' }, h('div', { class: 'choice', role: 'group', 'aria-label': 'Visualizer mode' }, ...modes), fps)),
-    drums.el, synth.el, rack.el, roll.el, keys.el,
+    drums.el, synth.el, h('div', { class: 'perform' }, rack.el, pad.el), roll.el, keys.el,
   ),
   exportDialog,
 );
@@ -219,10 +243,12 @@ function frame(now: number) {
   }
   const heard = player.heardTime;
   while (player.cues[0] && player.cues[0].time <= heard) {
-    const { step, event } = player.cues.shift()!;
-    if (step !== undefined) {
-      drums.playhead(step % STEPS);
-      roll.playhead(step);
+    const { place, event } = player.cues.shift()!;
+    if (place) {
+      const visible = place.pattern === store.song.current;
+      drums.playhead(visible ? place.local % STEPS : -1);
+      roll.playhead(visible ? place.local : -1);
+      arrange.playhead(store.song.songMode ? place.slot : -1, place.pattern);
     }
     if (event?.k === 'drum') drums.flash(event.track);
     if (event?.k === 'on' && event.part === store.part && event.id > 0) sounding.set(event.id, event.note);
@@ -231,6 +257,7 @@ function frame(now: number) {
   if (!player.playing) {
     drums.playhead(-1);
     roll.playhead(-1);
+    arrange.playhead(-1, -1);
     if (!player.cues.length) sounding.clear();
   }
   const lit = new Set(sounding.values());
@@ -245,6 +272,7 @@ function frame(now: number) {
   (meter.firstElementChild as HTMLElement).style.transform = `scaleY(${level ** 0.6})`;
   attr(meter, 'aria-valuenow', Math.round(level * 100));
   rack.reduction(player.reduction);
+  rack.pump(player.pump);
   visual.frame(now, tap);
   if (now - fpsAt > 500) {
     fpsAt = now;

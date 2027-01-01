@@ -1,8 +1,9 @@
 import { clamp } from '../params';
-import { addNote, loopSteps, noteAt } from '../sequencer/pattern';
+import { patternSteps } from '../sequencer/arrange';
+import { addNote, noteAt } from '../sequencer/pattern';
 import { inScale, NOTE_NAMES, noteName, SCALES, stack } from '../sequencer/scale';
 import { STEPS, type Note } from '../song';
-import { button, choice, picker } from './controls';
+import { button, choice, picker, stepLane } from './controls';
 import { attr, h, svg, text, type View } from './dom';
 import type { Store } from './store';
 import { partTabs } from './synth-panel';
@@ -20,8 +21,8 @@ export function pianoRoll(store: Store, preview: (pitches: number[]) => void): P
   let cursor = { step: 0, row: 12 };
   let follow = true;
   const pitchOf = (row: number) => store.currentPart.base + ROWS - 1 - row;
-  const limit = () => loopSteps(store.song);
-  const setNotes = (key: string, notes: Note[]) => store.edit(key, (s) => (s.parts[store.part]!.notes = notes));
+  const limit = () => patternSteps(store.currentPattern);
+  const setNotes = (key: string, notes: Note[]) => store.edit(key, () => (store.currentLane.notes = notes));
 
   const keys = h('div', { class: 'roll-keys', 'aria-hidden': 'true' });
   const lanes = h('div', { class: 'roll-lanes' });
@@ -33,14 +34,14 @@ export function pianoRoll(store: Store, preview: (pitches: number[]) => void): P
   const paint = (step: number, pitch: number, len: number) => {
     const { root, scale } = store.song;
     const pitches = stack(pitch, root, scale, STACKS[size]!).filter((p) => p <= 127);
-    let { notes } = store.currentPart;
+    let { notes } = store.currentLane;
     for (const p of pitches) notes = addNote(notes, { start: step, len: Math.min(len, limit() - step), pitch: p, vel: 100 });
     setNotes('notes', notes);
     return pitches;
   };
   const toggle = (step: number, pitch: number) => {
-    const at = noteAt(store.currentPart.notes, step, pitch);
-    if (at) setNotes('erase', store.currentPart.notes.filter((n) => n !== at));
+    const at = noteAt(store.currentLane.notes, step, pitch);
+    if (at) setNotes('erase', store.currentLane.notes.filter((n) => n !== at));
     else preview(paint(step, pitch, LENGTHS[length]!));
   };
   const cellAt = (e: PointerEvent) => {
@@ -59,7 +60,7 @@ export function pianoRoll(store: Store, preview: (pitches: number[]) => void): P
     // Touch also scrolls, so it acts on release, in the click handler below.
     if (e.pointerType === 'touch') return;
     grid.setPointerCapture(e.pointerId);
-    const { notes } = store.currentPart;
+    const { notes } = store.currentLane;
     const hit = noteAt(notes, step, pitchOf(row));
     if (hit) {
       const edge = hit.start + hit.len - x < Math.min(0.35, hit.len * 0.35);
@@ -68,14 +69,14 @@ export function pianoRoll(store: Store, preview: (pitches: number[]) => void): P
     }
     const pitches = paint(step, pitchOf(row), LENGTHS[length]!);
     preview(pitches);
-    const added = store.currentPart.notes.filter((n) => n.start === step && pitches.includes(n.pitch));
-    drag = { kind: 'draw', before: store.currentPart.notes.filter((n) => !added.includes(n)), notes: added, x, row, moved: false };
+    const added = store.currentLane.notes.filter((n) => n.start === step && pitches.includes(n.pitch));
+    drag = { kind: 'draw', before: store.currentLane.notes.filter((n) => !added.includes(n)), notes: added, x, row, moved: false };
   });
   grid.addEventListener('pointermove', (e) => {
     if (!drag) {
       if (e.pointerType === 'mouse') {
         const { x, row } = cellAt(e);
-        const hit = noteAt(store.currentPart.notes, Math.floor(x), pitchOf(row));
+        const hit = noteAt(store.currentLane.notes, Math.floor(x), pitchOf(row));
         grid.style.cursor = !hit ? 'crosshair' : hit.start + hit.len - x < Math.min(0.35, hit.len * 0.35) ? 'ew-resize' : 'grab';
       }
       return;
@@ -116,6 +117,18 @@ export function pianoRoll(store: Store, preview: (pitches: number[]) => void): P
     view.update();
   });
 
+  // Automation of the bar shown, one column per step.
+  const shown = (s: number) => store.bar * STEPS + s;
+  const slides = Array.from({ length: STEPS }, (_, s) =>
+    h('button', { type: 'button', class: 'slide', 'aria-label': `Slide into step ${s + 1}`, onclick: () => store.edit('slide', () => (store.currentLane.slides[shown(s)] = !store.currentLane.slides[shown(s)])) }),
+  );
+  const accents = stepLane({
+    label: (s) => `Filter accent of step ${s + 1}`,
+    min: 0,
+    get: (s) => store.currentLane.accents[shown(s)]!,
+    set: (s, v) => store.edit('accent', () => (store.currentLane.accents[shown(s)] = v)),
+  });
+
   const pages = [0, 1, 2, 3].map((i) =>
     h('button', { type: 'button', 'aria-label': `Bar ${i + 1}`, onclick: () => { follow = false; store.select({ bar: i }); } }, h('b', {}, String(i + 1)), svg('<svg viewBox="0 0 16 25" preserveAspectRatio="none" aria-hidden="true"><path/></svg>')),
   );
@@ -124,7 +137,7 @@ export function pianoRoll(store: Store, preview: (pitches: number[]) => void): P
   const local = (set: (v: number) => void) => (v: number) => { set(v); view.update(); };
   const tools = [
     partTabs(store),
-    choice(option('Loop', ['1', '2', '4'], () => [1, 2, 4].indexOf(store.song.bars), (i) => store.edit('bars', (s) => (s.bars = [1, 2, 4][i]!)), 'Loop length in bars')),
+    choice(option('Loop', ['1', '2', '4'], () => [1, 2, 4].indexOf(store.currentPattern.bars), (i) => store.edit('bars', () => (store.currentPattern.bars = [1, 2, 4][i]!)), 'Loop length in bars')),
     choice(option('Paint', ['Note', 'Triad', '7th'], () => size, local((v) => (size = v)), 'Notes painted per click')),
     picker(option('Length', ['1/16', '1/8', '1/4', '1/2', '1 bar'], () => length, local((v) => (length = v)), 'Length of new notes')),
     picker(option('Key', NOTE_NAMES, () => store.song.root, (v) => store.edit('root', (s) => (s.root = v)))),
@@ -140,9 +153,15 @@ export function pianoRoll(store: Store, preview: (pitches: number[]) => void): P
       followButton,
       labelled('Loop bars', tools[1]!.el), labelled('Paint', tools[2]!.el), tools[3]!.el, tools[4]!.el, tools[5]!.el,
       labelled('View', h('div', { class: 'choice' }, button('-8ve', () => shift(-12), { 'aria-label': 'Show an octave lower' }), button('+8ve', () => shift(12), { 'aria-label': 'Show an octave higher' }))),
-      button('Clear', () => setNotes('clear', []), { 'aria-label': 'Clear the notes of this part' }),
+      button('Clear', () => store.clearLane(), { 'aria-label': 'Clear the notes of this part' }),
     ),
-    h('div', { class: 'roll-scroll' }, h('div', { class: 'roll-body' }, keys, grid)),
+    h('div', { class: 'roll-scroll' },
+      h('div', { class: 'roll-body' }, keys, grid),
+      h('div', { class: 'automation' },
+        h('span', { class: 'label', title: 'The note glides in from the one before' }, 'Slide'), h('div', { class: 'steps' }, ...slides),
+        h('span', { class: 'label', title: 'How far the step opens the filter' }, 'Accent'), accents.el,
+      ),
+    ),
   );
 
   const laneRows = Array.from({ length: ROWS }, () => h('div'));
@@ -153,8 +172,10 @@ export function pianoRoll(store: Store, preview: (pitches: number[]) => void): P
   const view: PianoRoll = {
     el,
     update() {
-      const { root, scale, parts, bars } = store.song;
-      const { base, notes } = store.currentPart;
+      const { root, scale } = store.song;
+      const { bars } = store.currentPattern;
+      const { base } = store.currentPart;
+      const { notes } = store.currentLane;
       attr(el, 'data-part', store.part);
       for (let row = 0; row < ROWS; row++) {
         const pitch = pitchOf(row);
@@ -188,7 +209,12 @@ export function pianoRoll(store: Store, preview: (pitches: number[]) => void): P
         p.hidden = i >= bars;
       });
       attr(followButton, 'aria-pressed', follow);
-      attr(el, 'data-notes', parts[store.part]!.notes.length);
+      attr(el, 'data-notes', notes.length);
+      slides.forEach((b, s) => {
+        attr(b, 'aria-pressed', store.currentLane.slides[shown(s)]!);
+        b.classList.toggle('idle', !notes.some((n) => n.start === shown(s)));
+      });
+      accents.update();
       for (const t of tools) t.update();
     },
     playhead(step) {
