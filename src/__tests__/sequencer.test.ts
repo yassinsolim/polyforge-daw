@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GROOVES } from '../grooves';
 import { PRESETS } from '../presets';
 import { arpCycle, arpNote } from '../sequencer/arp';
+import { Cursor, locate, songSteps } from '../sequencer/arrange';
 import { parseMidi } from '../sequencer/midi';
 import { addNote, partNotes, renderEvents } from '../sequencer/pattern';
 import { inScale, noteName, quantize, SCALES, stack } from '../sequencer/scale';
@@ -75,8 +76,8 @@ describe('arpeggiator', () => {
 describe('pattern', () => {
   const song = () => {
     const s = emptySong(PRESETS[0]!.patch);
-    s.bars = 1;
-    s.parts[0]!.notes = [note(0, 4, 60), note(0, 4, 64), note(14, 8, 67)];
+    s.patterns[0]!.bars = 1;
+    s.patterns[0]!.parts[0]!.notes = [note(0, 4, 60), note(0, 4, 64), note(14, 8, 67)];
     return s;
   };
   it('plays notes on their step, every loop, cut at the loop end', () => {
@@ -95,7 +96,7 @@ describe('pattern', () => {
     const s = song();
     s.master.bpm = 120;
     s.master.swing = 0.5;
-    s.tracks[3]!.steps[1] = 100;
+    s.patterns[0]!.drums[3]![1] = 100;
     const { events, seconds } = renderEvents(s, 2);
     expect(seconds).toBe(4);
     const hats = events.filter((e) => e.k === 'drum').map((e) => e.t);
@@ -121,19 +122,70 @@ describe('pattern', () => {
     expect(audible(tracks)).toEqual([false, true, false, false, false, false, false, false]);
   });
   it('every starter groove plays drums and both parts, in view of the piano roll', () => {
-    expect(GROOVES.map((g) => g.bpm)).toEqual([112, 128, 124, 88]);
+    expect(GROOVES.map((g) => g.bpm)).toEqual([112, 128, 124, 88, 130]);
     for (const g of GROOVES) {
       const s = g.song();
-      expect(s.tracks.filter((t) => t.steps.some(Boolean)).length).toBeGreaterThanOrEqual(4);
-      for (const p of s.parts) {
-        expect(p.notes.length).toBeGreaterThan(10);
-        for (const n of p.notes) {
-          expect(n.pitch - p.base, `${g.name} ${n.pitch}`).toBeGreaterThanOrEqual(0);
-          expect(n.pitch - p.base, `${g.name} ${n.pitch}`).toBeLessThan(25);
+      const a = s.patterns[0]!;
+      expect(a.drums.filter((d) => d.some(Boolean)).length).toBeGreaterThanOrEqual(4);
+      s.parts.forEach(({ base }, p) => {
+        const { notes } = a.parts[p]!;
+        expect(notes.length).toBeGreaterThan(10);
+        for (const n of notes) {
+          expect(n.pitch - base, `${g.name} ${n.pitch}`).toBeGreaterThanOrEqual(0);
+          expect(n.pitch - base, `${g.name} ${n.pitch}`).toBeLessThan(25);
           expect(n.start + n.len, g.name).toBeLessThanOrEqual(64);
         }
-      }
+      });
     }
+  });
+});
+
+describe('song chain', () => {
+  /** A plays pitch 60, B 61 and so on, once at their start. Bars: 1, 2, 1, 4. */
+  const song = (chain: number[]) => {
+    const s = emptySong(PRESETS[0]!.patch);
+    s.patterns.forEach((p, i) => {
+      p.bars = [1, 2, 1, 4][i]!;
+      p.parts[0]!.notes = [note(0, 2, 60 + i)];
+    });
+    return Object.assign(s, { chain, songMode: true });
+  };
+  it('plays A A B C back to back and then repeats', () => {
+    const s = song([0, 0, 1, 2]);
+    expect(songSteps(s)).toBe(80);
+    const heard = Array.from({ length: 96 }, (_, i) => partNotes(s, 0, i).map((n) => [i, n.pitch])).flat();
+    expect(heard).toEqual([[0, 60], [16, 60], [32, 61], [64, 62], [80, 60]]);
+    expect(locate(s, 50)).toEqual({ slot: 2, pattern: 1, local: 18 });
+  });
+  it('loops the pattern on screen when song mode is off', () => {
+    const s = Object.assign(song([0, 1]), { songMode: false, current: 3 });
+    expect(songSteps(s)).toBe(64);
+    expect(locate(s, 70)).toEqual({ slot: 0, pattern: 3, local: 6 });
+  });
+  it('keeps its place in live playback when the chain or the pattern changes', () => {
+    const s = song([0, 1, 2]);
+    const cursor = new Cursor();
+    cursor.start();
+    const at = (step: number) => locate(s, cursor.at(s, step));
+    for (let i = 0; i < 20; i++) at(i);
+    expect(at(20)).toEqual({ slot: 1, pattern: 1, local: 4 });
+    s.chain.push(3, 3);
+    expect(at(21)).toEqual({ slot: 1, pattern: 1, local: 5 });
+    s.chain = [2];
+    expect(at(22)).toEqual({ slot: 0, pattern: 2, local: 6 });
+    s.songMode = false;
+    s.current = 1;
+    expect(at(23)).toEqual({ slot: 0, pattern: 1, local: 7 });
+    expect(at(24 + 32)).toEqual({ slot: 0, pattern: 1, local: 8 });
+  });
+  it('slides in from the note before, across patterns, and ties what touches it', () => {
+    const s = song([0, 1]);
+    s.patterns[0]!.parts[0]!.notes = [note(12, 4, 50)];
+    s.patterns[1]!.parts[0]!.slides[0] = true;
+    s.patterns[1]!.parts[0]!.slides[8] = true;
+    s.patterns[1]!.parts[0]!.notes.push(note(8, 1, 70));
+    expect(partNotes(s, 0, 16)).toMatchObject([{ pitch: 61, slide: { from: 50, tie: true } }]);
+    expect(partNotes(s, 0, 24)).toMatchObject([{ pitch: 70, slide: { from: 61, tie: false } }]);
   });
 });
 

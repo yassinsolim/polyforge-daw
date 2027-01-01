@@ -2,21 +2,24 @@ import { engineParams, type EngineEvent } from './dsp/engine';
 import { Graph, loadEngine } from './dsp/graph';
 import { ARP_RATE_STEPS } from './params';
 import { arpNote } from './sequencer/arp';
+import { Cursor, locate, type Place } from './sequencer/arrange';
 import { noteEvents, stepEvents, type PlayedNote } from './sequencer/pattern';
 import { Scheduler } from './sequencer/scheduler';
 import { span } from './sequencer/timing';
-import { STEPS, type Song } from './song';
+import type { Song } from './song';
 
 type HeldKey = { part: number; pitch: number; vel: number; id: number };
 
-/** What the screen needs to follow the sound: an event and when it is heard. */
-export type Cue = { time: number; step?: number; event?: EngineEvent };
+/** What the screen needs to follow the sound: a place in the song or an event, and when it is heard. */
+export type Cue = { time: number; place?: Place; event?: EngineEvent };
 
 /** The live instrument: audio context, transport, and notes from the player's hands. */
 export class Player {
   playing = false;
   /** The gain the limiter applies, 1 when idle. */
   reduction = 1;
+  /** The gain the sidechain pump applies to the synths, 1 when idle. */
+  pump = 1;
   readonly cues: Cue[] = [];
   spectrum: AnalyserNode | undefined;
   scope: [AnalyserNode, AnalyserNode] | undefined;
@@ -29,6 +32,7 @@ export class Player {
   private nextId = -1;
   private arpFrom = 0;
   private readonly clock: Scheduler;
+  private readonly cursor = new Cursor();
 
   constructor(private song: Song) {
     this.clock = new Scheduler(
@@ -56,6 +60,7 @@ export class Player {
     await loadEngine(ctx);
     const graph = new Graph(ctx, this.song);
     graph.onReduction = (gain) => (this.reduction = gain);
+    graph.onPump = (gain) => (this.pump = gain);
     graph.output.connect(ctx.destination);
     this.spectrum = new AnalyserNode(ctx, { fftSize: 4096, smoothingTimeConstant: 0.35, minDecibels: -100, maxDecibels: -10 });
     graph.output.connect(this.spectrum);
@@ -84,6 +89,7 @@ export class Player {
     this.graph!.post({ type: 'flush' });
     this.send([{ t: this.ctx!.currentTime, k: 'sync' }]);
     this.arpFrom = 0;
+    this.cursor.start();
     this.clock.start();
   }
 
@@ -199,7 +205,12 @@ export class Player {
   }
 
   private step(step: number, time: number) {
-    const events = this.playing ? stepEvents(this.song, step, time) : [];
+    const events: EngineEvent[] = [];
+    if (this.playing) {
+      const pos = this.cursor.at(this.song, step);
+      events.push(...stepEvents(this.song, pos, time));
+      this.cues.push({ time, place: locate(this.song, pos) });
+    }
     this.song.parts.forEach(({ patch }, part) => {
       const keys = patch.arpMode ? this.arpHeld(part) : [];
       if (!keys.length) return;
@@ -210,14 +221,13 @@ export class Player {
         events.push(...noteEvents(this.song, { part, pitch, vel: 127 * Math.max(...keys.map((k) => k.vel)), pos, len: rate * patch.arpGate }, step, time));
       }
     });
-    if (this.playing) this.cues.push({ time, step: step % (this.song.bars * STEPS) });
     this.send(events);
   }
 
   private send(events: EngineEvent[]) {
     if (!this.graph || !events.length) return;
     this.graph.post({ type: 'events', events });
-    for (const event of events) if (event.k !== 'sync') this.cues.push({ time: event.t, event });
+    for (const event of events) if (event.k !== 'sync' && event.k !== 'filter') this.cues.push({ time: event.t, event });
     this.cues.sort((a, b) => a.time - b.time);
     // A hidden tab keeps playing but draws nothing, so nobody reads the cues.
     if (this.cues.length > 2000) this.cues.splice(0, 1000);

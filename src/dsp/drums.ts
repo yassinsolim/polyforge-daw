@@ -278,9 +278,6 @@ const OPEN = 4;
 const TRIM = [0.64, 0.66, 0.78, 0.8, 0.62, 0.55, 0.66, 0.5];
 
 export class DrumKit {
-  private duck = 0;
-  private ducked = 0;
-  private readonly duckFall: number;
   private readonly drums: Drum[];
   private readonly gains: number[];
   private params: TrackParams[];
@@ -296,7 +293,6 @@ export class DrumKit {
     this.params = params;
     this.on = on;
     this.gains = params.map((p, i) => (on[i] ? p.level : 0));
-    this.duckFall = Math.exp(-1 / (0.11 * sampleRate));
   }
 
   set(params: TrackParams[], on: boolean[]) {
@@ -309,7 +305,6 @@ export class DrumKit {
     if (!drum) return;
     drum.hit(vel, this.params[track]!);
     if (track === CLOSED) this.drums[OPEN]!.choke();
-    if (track === 0 && this.on[0]) this.duck = 1;
   }
 
   render(outL: Float32Array, outR: Float32Array, at: number, n: number) {
@@ -332,11 +327,5 @@ export class DrumKit {
       }
       this.gains[t] = g;
     }
-  }
-
-  /** Duck envelope for the synths: rises to 1 within a few milliseconds of a kick, then falls. */
-  nextDuck(): number {
-    this.duck *= this.duckFall;
-    return (this.ducked += (this.duck - this.ducked) * 0.01);
   }
 }

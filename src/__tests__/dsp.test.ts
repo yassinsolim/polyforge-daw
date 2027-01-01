@@ -5,6 +5,7 @@ import { adsrLevel, Envelope, type Adsr } from '../dsp/envelope';
 import { Ladder } from '../dsp/filter';
 import { Limiter } from '../dsp/limiter';
 import { midiToHz, Random } from '../dsp/math';
+import { pumpCurve } from '../dsp/pump';
 import { impulseResponse } from '../dsp/reverb';
 import { defaults, PATCH, TRACK, Wave, type Patch } from '../params';
 import { PRESETS } from '../presets';
@@ -166,6 +167,64 @@ describe('synth voices', () => {
     expect(Math.max(peak(l!), peak(r!))).toBeLessThan(1.6);
     expect(l!.every(Number.isFinite)).toBe(true);
     expect(peak(l!.subarray(3.9 * SR))).toBeLessThan(0.002);
+  });
+});
+
+describe('slides and filter accents', () => {
+  const slideOn = (t: number, note: number, id: number, from: number, tie: boolean): EngineEvent => ({ t, k: 'on', part: 0, id, note, vel: 0.8, slide: { from, tie } });
+  it.each([['mono', 1], ['poly', 0]])('a tied slide glides without a new attack (%s)', (_, mono) => {
+    const patch = { ...plain, mono, ampA: 0.1, ampR: 0.3 };
+    const x = render(patch, [on(0, 48, 1), off(0.5, 1), slideOn(0.5, 60, 2, 48, true), off(1, 2)], 1)[0]![0]!;
+    const early = pitchOf(x.subarray(0.5 * SR, 0.53 * SR));
+    expect(early).toBeGreaterThan(midiToHz(48) * 1.02);
+    expect(early).toBeLessThan(midiToHz(60) * 0.95);
+    expect(pitchOf(x.subarray(0.8 * SR, 0.98 * SR))).toBeCloseTo(midiToHz(60), 0);
+    // One voice at its steady level throughout.
+    const steady = rms(x.subarray(0.3 * SR, 0.45 * SR));
+    for (let t = 0.5; t < 0.95; t += 0.05) expect(rms(x.subarray(t * SR, (t + 0.05) * SR)) / steady).toBeCloseTo(1, 1);
+  });
+  it('an accent opens the filter and only while it lasts', () => {
+    const patch = { ...plain, osc1Wave: Wave.Saw, cutoff: 200 };
+    const x = render(patch, [on(0, 45, 1), { t: 0.5, k: 'filter', part: 0, accent: 1 }, { t: 1, k: 'filter', part: 0, accent: 0 }], 1.5)[0]![0]!;
+    const high = (t: number) => tone(x.subarray(t * SR, (t + 0.2) * SR), 1100);
+    expect(high(0.7)).toBeGreaterThan(high(0.2) * 20);
+    expect(high(1.25)).toBeLessThan(high(0.2) * 1.2);
+  });
+});
+
+describe('sidechain pump', () => {
+  /** Gain of the synth over time, from a render with the pump and one without. */
+  const gain = (duck: number, bpm: number, track = 0, muted = false) => {
+    const run = (amount: number) => {
+      const song = emptySong(plain);
+      Object.assign(song.master, { duck: amount, bpm });
+      song.tracks[0]!.mute = muted;
+      const engine = new Engine(SR, engineParams(song));
+      engine.schedule([on(0, 69), { t: 0.5, k: 'drum', track, vel: 1 }]);
+      const out = Array.from({ length: 3 }, () => [new Float32Array(2 * SR), new Float32Array(2 * SR)]);
+      engine.process(out, 0, 2 * SR);
+      return { x: out[0]![0]!, pumped: engine.pumped };
+    };
+    const wet = run(duck), dry = run(0);
+    const level = (x: Float32Array, t: number) => rms(x.subarray(t * SR, (t + 0.005) * SR));
+    return { at: (t: number) => level(wet.x, t) / level(dry.x, t), pumped: wet.pumped };
+  };
+  it('dips at the kick by the set amount and recovers in one beat', () => {
+    const full = gain(1, 120), half = gain(0.5, 120);
+    expect(full.at(0.48)).toBeCloseTo(1, 6);
+    expect(full.pumped).toBeLessThan(0.1);
+    expect(half.pumped).toBeGreaterThan(0.5);
+    expect(half.pumped).toBeLessThan(0.55);
+    expect(full.at(0.75)).toBeCloseTo(1 - pumpCurve(0.5), 1);
+    expect(full.at(1.02)).toBeCloseTo(1, 3);
+  });
+  it('follows the tempo', () => {
+    expect(gain(1, 60).at(1)).toBeCloseTo(1 - pumpCurve(0.5), 1);
+    expect(gain(1, 180).at(0.9)).toBeCloseTo(1, 3);
+  });
+  it('only an audible kick triggers it', () => {
+    expect(gain(1, 120, 1).pumped).toBe(1);
+    expect(gain(1, 120, 0, true).pumped).toBe(1);
   });
 });
 

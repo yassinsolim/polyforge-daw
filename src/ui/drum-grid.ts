@@ -1,13 +1,13 @@
 import { clamp, TRACK, type TrackParams } from '../params';
 import { ACCENT, NORMAL, STEPS, TRACK_NAMES } from '../song';
-import { button, knob } from './controls';
+import { button, knob, stepLane } from './controls';
 import { attr, h, text, type View } from './dom';
 import type { Store } from './store';
 
 export type DrumGrid = View & { playhead(step: number): void; flash(track: number): void };
 
 export function drumGrid(store: Store, hit: (track: number, vel: number) => void): DrumGrid {
-  const setStep = (key: string, track: number, step: number, vel: number) => store.edit(key, (s) => (s.tracks[track]!.steps[step] = vel));
+  const setStep = (key: string, track: number, step: number, vel: number) => store.edit(key, () => (store.currentPattern.drums[track]![step] = vel));
   const cells: HTMLButtonElement[][] = [];
   const names: HTMLButtonElement[] = [];
   const toggles: [HTMLButtonElement, HTMLButtonElement][] = [];
@@ -24,7 +24,7 @@ export function drumGrid(store: Store, hit: (track: number, vel: number) => void
     toggles.push([flag('mute'), flag('solo')]);
     const steps = Array.from({ length: STEPS }, (_, s) => {
       const cell = h('button', { type: 'button', class: 'step', 'data-step': s }, h('i'));
-      const value = () => store.song.tracks[t]!.steps[s]!;
+      const value = () => store.currentPattern.drums[t]![s]!;
       const next = (shift: boolean) => (shift ? (value() >= ACCENT ? NORMAL : 122) : value() ? 0 : NORMAL);
       cell.addEventListener('pointerdown', (e) => {
         if (e.pointerType !== 'mouse' || e.button !== 0) return;
@@ -59,33 +59,13 @@ export function drumGrid(store: Store, hit: (track: number, vel: number) => void
     setTimeout(() => (painted = false));
   });
 
-  // Velocity lane of the selected track.
-  const levels = Array.from({ length: STEPS }, (_, s) => {
-    const el = h('div', { class: 'vel', role: 'slider', tabindex: 0, 'aria-valuemin': 1, 'aria-valuemax': 127, 'aria-label': `Velocity of step ${s + 1}` }, h('i'));
-    el.addEventListener('keydown', (e) => {
-      const move = { ArrowUp: 8, ArrowDown: -8 }[e.key];
-      const v = store.currentTrack.steps[s]!;
-      if (!move || !v) return;
-      e.preventDefault();
-      setStep('vel', store.track, s, clamp(v + move, 1, 127));
-    });
-    return el;
+  const lane = stepLane({
+    label: (s) => `Velocity of step ${s + 1}`,
+    min: 1,
+    get: (s) => store.currentPattern.drums[store.track]![s]!,
+    set: (s, v) => setStep('vel', store.track, s, v),
+    editable: (s) => store.currentPattern.drums[store.track]![s]! > 0,
   });
-  const lane = h('div', { class: 'steps lane' }, ...levels);
-  const drag = (e: PointerEvent) => {
-    const box = lane.getBoundingClientRect();
-    const s = levels.findIndex((l) => {
-      const r = l.getBoundingClientRect();
-      return e.clientX >= r.left - 2 && e.clientX <= r.right + 2;
-    });
-    if (s < 0 || !store.currentTrack.steps[s]) return;
-    setStep('vel', store.track, s, Math.round(clamp(1 - (e.clientY - box.top) / box.height, 0.01, 1) * 127));
-  };
-  lane.addEventListener('pointerdown', (e) => {
-    lane.setPointerCapture(e.pointerId);
-    drag(e);
-  });
-  lane.addEventListener('pointermove', (e) => lane.hasPointerCapture(e.pointerId) && drag(e));
 
   const knobs = (Object.keys(TRACK) as (keyof TrackParams)[]).map((key) =>
     knob({
@@ -96,9 +76,9 @@ export function drumGrid(store: Store, hit: (track: number, vel: number) => void
     }),
   );
   const selected = h('h3');
-  const clear = button('Clear', () => store.edit('clear', (s) => s.tracks.forEach((t) => t.steps.fill(0))), { 'aria-label': 'Clear the drum pattern' });
+  const clear = button('Clear', () => store.edit('clear', () => store.currentPattern.drums.forEach((d) => d.fill(0))), { 'aria-label': 'Clear the drum pattern' });
   const el = h('section', { class: 'drums', 'aria-label': 'Drum machine' },
-    h('div', { class: 'drum-scroll' }, h('div', { class: 'drum-rows' }, ...rows, h('div', { class: 'drum-row' }, h('span', { class: 'lane-label' }, 'Velocity'), lane))),
+    h('div', { class: 'drum-scroll' }, h('div', { class: 'drum-rows' }, ...rows, h('div', { class: 'drum-row' }, h('span', { class: 'lane-label' }, 'Velocity'), lane.el))),
     h('div', { class: 'row drum-voice' }, selected, ...knobs.map((k) => k.el), clear),
   );
 
@@ -110,7 +90,7 @@ export function drumGrid(store: Store, hit: (track: number, vel: number) => void
         names[t]!.classList.toggle('selected', t === store.track);
         attr(toggles[t]![0], 'aria-pressed', track.mute);
         attr(toggles[t]![1], 'aria-pressed', track.solo);
-        track.steps.forEach((v, s) => {
+        store.currentPattern.drums[t]!.forEach((v, s) => {
           const cell = cells[t]![s]!;
           if (cell.dataset.vel === String(v)) return;
           cell.dataset.vel = String(v);
@@ -120,11 +100,7 @@ export function drumGrid(store: Store, hit: (track: number, vel: number) => void
           attr(cell, 'aria-label', `${TRACK_NAMES[t]} step ${s + 1}${v >= ACCENT ? ', accent' : ''}`);
         });
       });
-      store.currentTrack.steps.forEach((v, s) => {
-        levels[s]!.style.setProperty('--v', String(v / 127));
-        levels[s]!.classList.toggle('accent', v >= ACCENT);
-        attr(levels[s]!, 'aria-valuenow', v);
-      });
+      lane.update();
       text(selected, TRACK_NAMES[store.track]!);
       for (const k of knobs) k.update();
     },

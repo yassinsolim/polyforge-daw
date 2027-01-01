@@ -1,7 +1,6 @@
 import { GROOVES } from '../grooves';
 import { PRESETS } from '../presets';
-import { loopSteps } from '../sequencer/pattern';
-import { STEPS, type Part, type Song, type Track } from '../song';
+import { emptyPartPattern, type Part, type PartPattern, type Pattern, type Song, type Track } from '../song';
 
 const HISTORY = 100;
 
@@ -30,8 +29,13 @@ export class Store {
   get currentTrack(): Track {
     return this.song.tracks[this.track]!;
   }
-  get bars() {
-    return loopSteps(this.song) / STEPS;
+  /** The pattern on screen. */
+  get currentPattern(): Pattern {
+    return this.song.patterns[this.song.current]!;
+  }
+  /** What the selected part plays in it. */
+  get currentLane(): PartPattern {
+    return this.currentPattern.parts[this.part]!;
   }
 
   /** Changes the song. Edits with the same key in quick succession, such as one knob turn, undo as one. */
@@ -56,6 +60,25 @@ export class Store {
   select(change: Partial<Pick<Store, 'part' | 'track' | 'bar' | 'octave'>>) {
     Object.assign(this, change);
     this.touch();
+  }
+
+  selectPattern(i: number) {
+    this.song.current = i;
+    this.lastKey = '';
+    this.touch();
+  }
+
+  /** Copies the pattern on screen over another one and shows that, ready to be varied. */
+  copyPattern(to: number) {
+    this.edit('copy', (s) => {
+      s.patterns[to] = structuredClone(this.currentPattern);
+      s.current = to;
+    });
+    this.lastKey = '';
+  }
+
+  clearLane() {
+    this.edit('clear', () => (this.currentPattern.parts[this.part] = emptyPartPattern()));
   }
 
   load(song: Song, groove = -1) {
@@ -106,7 +129,7 @@ export class Store {
   }
 
   private touch() {
-    this.bar = Math.min(this.bar, this.bars - 1);
+    this.bar = Math.min(this.bar, this.currentPattern.bars - 1);
     this.changed();
   }
 }

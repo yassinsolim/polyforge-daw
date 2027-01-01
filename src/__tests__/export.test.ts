@@ -4,6 +4,8 @@ import { encodeWav } from '../export/wav';
 import { GROOVES } from '../grooves';
 import { format, fromNorm, legal, MASTER, PATCH, toNorm, TRACK } from '../params';
 import { PRESETS } from '../presets';
+import { emptySong, MAX_CHAIN, type Song } from '../song';
+import { V1_LINK } from './v1-link';
 
 describe('WAV encoder', () => {
   const l = Float32Array.from([0, 1, -1, 0.5, 2]);
@@ -34,13 +36,37 @@ describe('WAV encoder', () => {
   });
 });
 
+function checkPatterns(song: Song) {
+  expect(song.patterns).toHaveLength(4);
+  for (const p of song.patterns) {
+    expect([1, 2, 4]).toContain(p.bars);
+    expect(p.drums.map((d) => d.length)).toEqual(new Array(8).fill(16));
+    for (const v of p.drums.flat()) expect(v >= 0 && v <= 127).toBe(true);
+    expect(p.parts).toHaveLength(2);
+    for (const part of p.parts) {
+      expect([part.slides.length, part.accents.length]).toEqual([64, 64]);
+      for (const v of part.accents) expect(v >= 0 && v <= 127).toBe(true);
+      for (const n of part.notes) {
+        expect(n.start + n.len).toBeLessThanOrEqual(64);
+        expect(n.len).toBeGreaterThanOrEqual(1);
+        expect(n.pitch).toBeLessThanOrEqual(127);
+      }
+    }
+  }
+}
+
 describe('share links', () => {
   it.each(GROOVES.map((g) => [g.name, g] as const))('%s survives the trip through a URL', (_, g) => {
     const song = g.song();
     song.tracks[2]!.mute = true;
     song.tracks[5]!.solo = true;
     song.parts[1]!.mute = true;
-    song.bars = 2;
+    song.patterns[2]!.bars = 2;
+    song.patterns[3]!.parts[1]!.slides[63] = true;
+    song.patterns[3]!.parts[1]!.accents[62] = 127;
+    song.current = 2;
+    song.chain = [3, 0, 0, 2];
+    song.songMode = true;
     const url = shareUrl(song, 'https://example.test/app/?x=1#old');
     expect(url).toMatch(/^https:\/\/example\.test\/app\/\?x=1#p=[\w-]+$/);
     expect(url.length).toBeLessThan(8000);
@@ -67,23 +93,38 @@ describe('share links', () => {
       }
     };
     check(MASTER, song.master);
-    expect([song.bars, song.root, song.scale]).toEqual([4, 11, 0]);
+    expect([song.patterns[0]!.bars, song.root, song.scale]).toEqual([4, 11, 0]);
     expect(song.tracks).toHaveLength(8);
     for (const t of song.tracks) {
       check(TRACK, t.params);
-      expect(t.steps).toHaveLength(16);
-      for (const s of t.steps) expect(s).toBeLessThanOrEqual(127);
     }
     expect(song.parts).toHaveLength(2);
     for (const p of song.parts) {
       check(PATCH, p.patch);
       expect(PRESETS[p.preset]).toBeDefined();
-      for (const n of p.notes) {
-        expect(n.start + n.len).toBeLessThanOrEqual(64);
-        expect(n.len).toBeGreaterThanOrEqual(1);
-        expect(n.pitch).toBeLessThanOrEqual(127);
-      }
     }
+    checkPatterns(song);
+  });
+  it('makes hostile version 2 values legal', () => {
+    const pattern = [3, ['zzff', 7], [['ffffffff00', '1x1', 'ff'.repeat(900)], null]];
+    const evil = btoa(JSON.stringify([2, [], [5, 5, 99, 1, [7, -1, 'x', ...new Array(99).fill(1)]], null, [], [pattern, 'x']]));
+    const song = decodeSong(evil)!;
+    expect(song.current).toBe(3);
+    expect(song.chain).toHaveLength(MAX_CHAIN);
+    expect(song.chain.every((p) => song.patterns[p])).toBe(true);
+    checkPatterns(song);
+    expect(decodeSong(btoa(JSON.stringify([2])))!.chain).toEqual([0]);
+  });
+  it('opens links made by version 1', () => {
+    const song = decodeSong(V1_LINK)!;
+    const groove = GROOVES[1]!.song();
+    groove.master.bpm = 97;
+    groove.tracks[2]!.mute = true;
+    groove.tracks[5]!.solo = true;
+    groove.parts[1]!.mute = true;
+    groove.patterns[0]!.bars = 2;
+    const blank = emptySong(PRESETS[0]!.patch);
+    expect(song).toEqual({ ...groove, patterns: [groove.patterns[0], ...blank.patterns.slice(1)], chain: [0], current: 0, songMode: false });
   });
 });
 

@@ -1,4 +1,5 @@
 import { clamp, format, fromNorm, toNorm, type ParamDef } from '../params';
+import { ACCENT, STEPS } from '../song';
 import { attr, h, svg, text, type View } from './dom';
 
 type Binding = { def: ParamDef; get: () => number; set: (v: number) => void; name?: string };
@@ -87,6 +88,65 @@ export function picker({ def, get, set, name = def.label }: Binding): View {
     update() {
       if (Number(select.value) !== get()) select.value = String(get());
     },
+  };
+}
+
+/** Horizontal fader for a parameter that starts at zero. Gives the keyboard back to the synth after a drag. */
+export function slider({ def, get, set, name = def.label }: Binding): View {
+  const input = h('input', { type: 'range', min: 0, max: 1, step: 0.01, 'aria-label': name });
+  const value = h('output');
+  input.addEventListener('input', () => set(fromNorm(def, input.valueAsNumber)));
+  input.addEventListener('pointerup', () => input.blur());
+  return {
+    el: h('div', { class: 'slider' }, input, value),
+    update() {
+      const n = toNorm(def, get());
+      if (input.valueAsNumber !== n) input.value = String(n);
+      input.style.setProperty('--v', String(n));
+      attr(input, 'aria-valuetext', format(def, get()));
+      text(value, format(def, get()));
+    },
+  };
+}
+
+type Lane = { label: (step: number) => string; min: number; get: (step: number) => number; set: (step: number, v: number) => void; editable?: (step: number) => boolean };
+
+/** One draggable bar per step, 0-127. A drag across the lane draws a curve. */
+export function stepLane({ label, min, get, set, editable = () => true }: Lane): View {
+  const bars = Array.from({ length: STEPS }, (_, s) => {
+    const el = h('div', { class: 'vel', role: 'slider', tabindex: 0, 'aria-valuemin': min, 'aria-valuemax': 127, 'aria-label': label(s) }, h('i'));
+    el.addEventListener('keydown', (e) => {
+      const move = { ArrowUp: 8, ArrowDown: -8 }[e.key];
+      if (!move || !editable(s)) return;
+      e.preventDefault();
+      set(s, clamp(get(s) + move, min, 127));
+    });
+    return el;
+  });
+  const el = h('div', { class: 'steps lane' }, ...bars);
+  const drag = (e: PointerEvent) => {
+    const box = el.getBoundingClientRect();
+    const s = bars.findIndex((b) => {
+      const r = b.getBoundingClientRect();
+      return e.clientX >= r.left - 2 && e.clientX <= r.right + 2;
+    });
+    if (s >= 0 && editable(s)) set(s, clamp(Math.round((1 - (e.clientY - box.top) / box.height) * 127), min, 127));
+  };
+  el.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    el.setPointerCapture(e.pointerId);
+    drag(e);
+  });
+  el.addEventListener('pointermove', (e) => el.hasPointerCapture(e.pointerId) && drag(e));
+  return {
+    el,
+    update: () =>
+      bars.forEach((b, s) => {
+        const v = get(s);
+        b.style.setProperty('--v', String(v / 127));
+        b.classList.toggle('accent', v >= ACCENT);
+        attr(b, 'aria-valuenow', v);
+      }),
   };
 }
 

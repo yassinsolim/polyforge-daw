@@ -85,7 +85,7 @@ export const MASTER = {
   swing: pct('Swing', 0, 0, 0.65),
   volume: pct('Volume', 0.8),
   tape: pct('Tape', 0.2),
-  duck: pct('Duck', 0),
+  duck: pct('Pump', 0),
   room: pct('Room', 0.1),
   delayTime: pick('Time', DIVISIONS, 3),
   delayFeedback: pct('Feedbk', 0.4, 0, 0.9),

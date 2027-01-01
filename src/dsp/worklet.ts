@@ -19,6 +19,8 @@ export type EngineMessage =
 
 class EngineProcessor extends AudioWorkletProcessor {
   private readonly engine: Engine;
+  private blocks = 0;
+  private reported = 1;
   constructor({ processorOptions }: { processorOptions: EngineOptions }) {
     super();
     this.engine = new Engine(sampleRate, processorOptions.params);
@@ -34,6 +36,12 @@ class EngineProcessor extends AudioWorkletProcessor {
   }
   process(_inputs: Float32Array[][], outputs: Float32Array[][]) {
     this.engine.process(outputs, currentFrame, outputs[0]![0]!.length);
+    if (++this.blocks % 8 === 0) {
+      const { pumped } = this.engine;
+      if (pumped !== this.reported) this.port.postMessage(pumped);
+      this.reported = pumped;
+      this.engine.pumped = 1;
+    }
     return true;
   }
 }
